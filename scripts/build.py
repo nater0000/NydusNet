@@ -7,6 +7,7 @@ import logging
 import toml
 import shutil
 import tempfile
+import hashlib
 import sys # Added for sys.platform check
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -40,6 +41,38 @@ def get_config_value(key: str) -> str | None: # Return None if not found
         return None
 
 
+def _verify_checksum(content: bytes, checksum_url: str, archive_name: str) -> bool:
+    """Verifies content against the vendor-published sha256 manifest
+    (sha256sum.txt) at checksum_url.
+
+    Returns False only on a *detected mismatch* — if the manifest can't be
+    fetched or doesn't list the archive we warn and continue (upstream
+    naming has varied between releases)."""
+    try:
+        resp = requests.get(checksum_url, timeout=30)
+        resp.raise_for_status()
+    except requests.RequestException as e:
+        logging.warning(f"Could not fetch checksum manifest ({e}); download unverified.")
+        return True
+
+    expected = None
+    for line in resp.text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[-1].lstrip('*') == archive_name:
+            expected = parts[0].lower()
+            break
+    if not expected:
+        logging.warning(f"{archive_name} not listed in checksum manifest; download unverified.")
+        return True
+
+    actual = hashlib.sha256(content).hexdigest()
+    if actual != expected:
+        logging.error(f"CHECKSUM MISMATCH for {archive_name}: got {actual}, expected {expected}. Refusing to use this archive.")
+        return False
+    logging.info(f"Checksum verified for {archive_name}.")
+    return True
+
+
 def download_syncthing(version: str) -> bool: # Explicit return type
     """Downloads and extracts the full Syncthing package if it doesn't already exist."""
     if not version:
@@ -70,6 +103,9 @@ def download_syncthing(version: str) -> bool: # Explicit return type
         logging.info(f"Downloading Syncthing from {url}...")
         response = requests.get(url, stream=True, timeout=60) # Add timeout
         response.raise_for_status() # Check for HTTP errors (4xx or 5xx)
+        checksum_url = f"https://github.com/syncthing/syncthing/releases/download/{version}/sha256sum.txt"
+        if not _verify_checksum(response.content, checksum_url, url.rsplit('/', 1)[-1]):
+            return False
         logging.info("Download complete. Extracting...")
 
         with tempfile.TemporaryDirectory() as temp_dir:
