@@ -17,6 +17,7 @@ class SyncthingManager:
         self.process = None
         self.api_key = None
         self.api_client = None
+        self._listen_port = 0  # sync-listener port chosen at start()
         self.my_device_id = None
         self.is_running = False
 
@@ -49,6 +50,14 @@ class SyncthingManager:
              logging.error(f"Could not create SyncData directory {self.sync_folder_path}: {e}")
         self.folder_label = "NydusNetConfig" # Syncthing Folder Label
 
+    # Sync listeners: never the stock 22000 — an upstream Syncthing install
+    # (or another app bundling syncthing) grabs it first and silently
+    # degrades us to outbound+relay. Scan 22310+ for a port with TCP *and*
+    # UDP free (the QUIC listener needs the UDP half). Distinct range from
+    # NerazimNet's 22210+ so the two apps stay predictable side-by-side.
+    SYNC_LISTEN_BASE = 22310
+    SYNC_LISTEN_SCAN = 100
+
     def start(self, base_port=8385, max_retries=10) -> bool:
         """Starts the Syncthing process, finds an open port, and initializes the API client."""
         if self.is_running:
@@ -60,6 +69,22 @@ class SyncthingManager:
             logging.error(f"Syncthing executable NOT FOUND at expected location: {self.syncthing_exe_path}")
             # Raise specific error to be caught in app.py
             raise FileNotFoundError(f"Syncthing not found: {self.syncthing_exe_path}")
+
+        # Syncthing config/data path within AppData
+        config_path = os.path.join(self.app_data_path, "syncthing_config")
+        log_path = os.path.join(config_path, "syncthing.log")
+        try:
+            os.makedirs(config_path, exist_ok=True) # Ensure config dir exists
+        except OSError as e:
+            logging.error(f"Cannot create Syncthing config directory {config_path}: {e}")
+            raise RuntimeError(f"Cannot create Syncthing config directory: {e}") from e
+
+        # Re-point the sync listeners off stock 22000 before launch —
+        # generate config.xml on fresh installs so the listener rewrite
+        # happens before the process ever serves (we must never hold
+        # 22000: stock clients treat it as a stock peer's port).
+        self._ensure_generated_config(config_path)
+        self._listen_port = self._prepare_listen_port(config_path)
 
         # --- Clean up any orphaned background processes holding the database lock ---
         try:
@@ -89,15 +114,6 @@ class SyncthingManager:
             
             if not port_found:
                  raise RuntimeError("Could not find any available ports for Syncthing.")
-
-            # Syncthing config/data path within AppData
-            config_path = os.path.join(self.app_data_path, "syncthing_config")
-            log_path = os.path.join(config_path, "syncthing.log")
-            try:
-                os.makedirs(config_path, exist_ok=True) # Ensure config dir exists
-            except OSError as e:
-                logging.error(f"Cannot create Syncthing config directory {config_path}: {e}")
-                raise RuntimeError(f"Cannot create Syncthing config directory: {e}") from e
 
             # Command parts
             command_parts = [
@@ -173,6 +189,10 @@ class SyncthingManager:
                 api_init_success = self._initialize_api_client(config_path, current_port) # Initialize API
 
                 if api_init_success:
+                    # Enforce our non-22000 sync-listener port — idempotent
+                    # safety net in case the pre-launch path couldn't patch
+                    # the config (e.g. generate failed on a fresh install).
+                    self._apply_listen_addresses()
                     logging.info("Syncthing startup and API connection successful.")
                     return True # Successfully started and connected
                 else:
@@ -295,6 +315,168 @@ class SyncthingManager:
             self.api_key = None
             self.my_device_id = None
             return False # Indicate failure
+
+    # ------------------------------------------------------------------
+    # Sync listener port (non-default, collision-proof)
+    # ------------------------------------------------------------------
+
+    # 'default' expands to tcp+quic+relay upstream — when we replace it
+    # the relay entry must be added back or inbound-via-relay is lost.
+    RELAY_ADDRESS = 'dynamic+https://relays.syncthing.net/endpoint'
+
+    def _ensure_generated_config(self, config_path):
+        """Fresh installs have no config.xml — generate one now so the
+        listeners get rewritten before the first serve, keeping the
+        process off stock 22000 entirely. --no-port-probing yields the
+        literal 'default' listener (our rewrite path) instead of
+        generate's own probe, which would take 22000 when free."""
+        config_xml = os.path.join(config_path, "config.xml")
+        if os.path.exists(config_xml):
+            return
+        logging.info("Fresh install — generating Syncthing config...")
+        cmd = [self.syncthing_exe_path, 'generate',
+               f'--home={config_path}', '--no-port-probing']
+        kwargs = {'capture_output': True, 'text': True, 'timeout': 30}
+        if sys.platform == 'win32':
+            kwargs['creationflags'] = subprocess.CREATE_NO_WINDOW
+        try:
+            result = subprocess.run(cmd, **kwargs)
+            if result.returncode != 0 or not os.path.exists(config_xml):
+                logging.warning(
+                    f"'syncthing generate' failed (rc={result.returncode}); "
+                    "first launch self-generates and is fixed via REST.")
+        except Exception as e:
+            logging.warning(f"Could not pre-generate Syncthing config: {e}")
+
+    @staticmethod
+    def _port_free(port, sock_type=socket.SOCK_STREAM) -> bool:
+        try:
+            with socket.socket(socket.AF_INET, sock_type) as s:
+                s.bind(('', port))
+            return True
+        except OSError:
+            return False
+
+    def _free_listen_port(self) -> int:
+        """First port >= SYNC_LISTEN_BASE with TCP *and* UDP free —
+        the QUIC listener needs the UDP half of the pair."""
+        for port in range(self.SYNC_LISTEN_BASE,
+                          self.SYNC_LISTEN_BASE + self.SYNC_LISTEN_SCAN):
+            if (self._port_free(port, socket.SOCK_STREAM)
+                    and self._port_free(port, socket.SOCK_DGRAM)):
+                return port
+        return None
+
+    @staticmethod
+    def _existing_listen_port(config_xml) -> int:
+        """The explicit TCP port already configured, or None when the
+        config is absent or still stock ('default' / :22000)."""
+        try:
+            root = ET.parse(config_xml).getroot()
+        except Exception:
+            return None
+        for node in root.findall('.//options/listenAddress'):
+            text = (node.text or '').strip()
+            if text.startswith('tcp://') and ':' in text:
+                try:
+                    port = int(text.rsplit(':', 1)[1])
+                except ValueError:
+                    continue
+                if port != 22000:
+                    return port
+        return None
+
+    def _prepare_listen_port(self, config_path) -> int:
+        """Pick the sync-listener port for this launch; when config.xml
+        already exists, rewrite its <listenAddress> entries so the
+        process binds it immediately.
+
+        An existing non-22000 explicit port is reused when still free —
+        no point churning the port between runs. Stock entries
+        ('default'/:22000) are always replaced; relay/dynamic entries
+        are preserved. Fresh installs have no config.xml yet — the port
+        is applied via REST post-init instead (_apply_listen_addresses).
+        Returns the chosen port, or 0 when nothing was free."""
+        config_xml = os.path.join(config_path, "config.xml")
+        existing = self._existing_listen_port(config_xml)
+        port = None
+        if existing and self._port_free(existing):
+            port = existing
+        if port is None:
+            port = self._free_listen_port()
+        if not port:
+            logging.warning(
+                "No free port found for Syncthing sync listener "
+                f"({self.SYNC_LISTEN_BASE}+); leaving config unchanged.")
+            return 0
+        if existing != port and os.path.exists(config_xml):
+            self._write_listen_addresses(config_xml, port)
+        return port
+
+    def _write_listen_addresses(self, config_xml, port):
+        """Replace 'default'/:22000 listenAddress entries with an explicit
+        tcp+quic pair on `port`; relay/dynamic entries are preserved."""
+        try:
+            tree = ET.parse(config_xml)
+            root = tree.getroot()
+            options = root.find('options')
+            if options is None:
+                return
+            removed_default = False
+            for node in list(options.findall('listenAddress')):
+                text = (node.text or '').strip()
+                if text == 'default':
+                    removed_default = True
+                    options.remove(node)
+                elif text.startswith(('tcp://', 'quic://')):
+                    options.remove(node)
+            for scheme in ('tcp', 'quic'):
+                el = ET.SubElement(options, 'listenAddress')
+                el.text = f'{scheme}://0.0.0.0:{port}'
+            # 'default' included relay listening — restore it explicitly
+            if removed_default and not any(
+                    (n.text or '').strip().startswith('dynamic+')
+                    for n in options.findall('listenAddress')):
+                el = ET.SubElement(options, 'listenAddress')
+                el.text = self.RELAY_ADDRESS
+            tree.write(config_xml, encoding='UTF-8', xml_declaration=True)
+            logging.info(f"Syncthing sync listeners set to port {port} (tcp+quic).")
+        except Exception as e:
+            logging.warning(f"Could not rewrite Syncthing listen addresses: {e}")
+
+    def _apply_listen_addresses(self):
+        """Idempotent post-start enforcement via REST.
+
+        Fresh installs generate config.xml on first run with stock 22000
+        listeners — too late to patch before launch — so this re-points
+        and persists them for the next start. Also catches any config
+        the pre-launch rewrite couldn't reach."""
+        if not self._listen_port or not self.api_client:
+            return
+        try:
+            config = self.api_client.system.config()
+            options = config.get('options') or {}
+            want = [f'tcp://0.0.0.0:{self._listen_port}',
+                    f'quic://0.0.0.0:{self._listen_port}']
+            have = list(options.get('listenAddresses') or [])
+            kept = [a for a in have
+                    if not str(a).startswith(('tcp://', 'quic://'))
+                    and a != 'default']
+            new_addrs = want + kept
+            # 'default' included relay listening — restore it explicitly
+            if 'default' in have and not any(
+                    str(a).startswith('dynamic+') for a in new_addrs):
+                new_addrs.append(self.RELAY_ADDRESS)
+            if have == new_addrs:
+                return
+            options['listenAddresses'] = new_addrs
+            config['options'] = options
+            self.api_client.system.set_config(config)
+            logging.info(
+                f"Syncthing sync listeners re-pointed to {self._listen_port} "
+                "via API (takes effect on next start).")
+        except Exception as e:
+            logging.warning(f"Could not enforce Syncthing listen port: {e}")
 
     def stop(self):
         """Stops the Syncthing process if it's running."""
